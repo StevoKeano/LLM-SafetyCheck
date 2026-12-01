@@ -1,78 +1,98 @@
-# Local LLM Security & Provenance Suite
+# LLM-SafetyCheck
 
-A lightweight Python security auditing toolkit designed to protect local AI workstations from **host-level deserialization exploits**, **template injections**, and **supply-chain tampering** when running open-weights models (DeepSeek, Qwen, Llama, Mistral, etc.).
-
-## Overview
-
-When downloading open-weights LLMs from third-party repositories or community quantizers, models carry two distinct classes of security risk:
-1. **Host-Level Serialization Exploits:** Malicious payloads embedded in `.bin`/`.pt`/`.pkl` files, `auto_map` Python scripts, or GGUF Jinja2 chat templates that execute arbitrary code on your machine upon loading.
-2. **Supply-Chain & Weight Tampering:** Altered GGUF/Safetensors shards or backdoored Mixture-of-Experts (MoE) checkpoints (such as dormant-neuron attacks like *Lazare, veni foras*) distributed via typo-squatted or compromised repositories.
-
-This repository provides two standalone utilities to audit raw model directories and local Ollama model stores before execution.
+A lightweight security auditing and cryptographic provenance toolkit for local Large Language Models (LLMs). Designed to protect local AI workstations from **host-level deserialization exploits**, **Jinja2 chat-template injections**, **malicious configuration hooks**, and **supply-chain tampering** across GGUF, Safetensors, PyTorch/Pickle, Keras, and Ollama model stores.
 
 ---
 
-## Tools Included
+## Repository Contents
 
-### 1. `scan_llm.py` — Static Model & Malware Scanner
-Performs deep static inspection of raw downloaded model directories (Hugging Face snapshots, PyTorch checkpoints, and standalone GGUF/Safetensors files) without loading tensors into memory or executing untrusted code.
-
-* **Pickle & PyTorch Bytecode Disassembly (`.bin`, `.pt`, `.pth`, `.pkl`, `.ckpt`):** Safely disassembles opcode streams using Python's `pickletools` to flag arbitrary code execution primitives (`GLOBAL`, `STACK_GLOBAL`, `INST`, `REDUCE`) referencing dangerous modules (`os`, `subprocess`, `socket`, `eval`, `ctypes`, etc.).
-* **GGUF & Tokenizer Template Auditing (`.gguf`, `tokenizer_config.json`):** Validates GGUF magic headers and scans embedded Jinja2 chat templates for Server-Side Template Injection (SSTI) and agent-hijacking patterns (`__subclasses__`, `__globals__`, shell reverse-connect payloads).
-* **Safetensors Header Verification (`.safetensors`):** Parses the 8-byte little-endian header length and JSON metadata block to detect oversized header Denial-of-Service (DoS) payloads and suspicious metadata strings.
-* **Remote Code Execution (RCE) Gatekeeping (`config.json`, `*.py`):** Flags `auto_map` hooks and bundled Python scripts that execute arbitrary code if loaded with `trust_remote_code=True`.
-
-### 2. `verify_ollama_models.py` — Ollama & Hugging Face SHA-256 Provenance Auditor
-Audits local Ollama model stores (e.g., `Z:\.ollama\models`) by verifying both on-disk byte integrity and cryptographic provenance against upstream registries.
-
-* **Local Disk Integrity Check:** Parses every JSON manifest in `manifests/` and recomputes the SHA-256 digest of its primary weight blob (`application/vnd.ollama.image.model`) in `blobs/` to detect drive corruption or post-download tampering.
-* **Hugging Face LFS Verification (`hf.co` & mapped repos):** Queries the Hugging Face Hub API and Git LFS `ETag` headers to confirm that locally stored GGUF blobs match upstream Hugging Face SHA-256 checksums byte-for-byte.
-* **Official Ollama Registry Verification (`registry.ollama.ai`):** Queries Ollama's OCI distribution manifest API (`v2/.../manifests/<tag>`) to verify that standard library models match Ollama's official layer digests.
-* **Resilient Manifest Parsing:** Safely handles interrupted pulls (`"layers": null`), missing blobs, custom local `Modelfile` builds, and third-party registries.
+| File | Purpose |
+| :--- | :--- |
+| **`LLM-Security-Malware-Scanner.py`** | Static malware and RCE scanner for downloaded model folders, weights, configs, and Ollama blobs. Prints a full scanned inventory and highlights flagged files in **RED**. |
+| **`verify_ollama_models.py`** | Cryptographic SHA-256 provenance auditor for local Ollama installations. Compares on-disk model blobs against local manifests, Hugging Face Git LFS hashes, and the official Ollama Registry. |
+| **`README.md`** | Documentation, threat scope, and usage instructions. |
 
 ---
 
-## Installation
+## Threat Model & Why Two Tools Are Needed
 
-Requires **Python 3.10+**.
+1. **Host-Level Malware (Serialization & Template Exploits):** Malicious payloads embedded in model containers (`.bin`, `.pt`, `.pkl`, `.keras`), configuration files (`config.json` `auto_map` or Hydra `_target_` hooks), or GGUF `tokenizer.chat_template` strings that execute arbitrary OS commands when loaded. **`LLM-Security-Malware-Scanner.py`** detects these statically without loading weights into memory or executing untrusted bytecode.
+2. **Supply-Chain Tampering & Bit-Rot:** Altered or corrupted model weight shards downloaded from unofficial mirrors or modified on disk. **`verify_ollama_models.py`** verifies end-to-end SHA-256 integrity against upstream Hugging Face LFS and Ollama OCI digests.
+3. **Behavioral Backdoors / Dormant Neuron Trojans:** Weight-space backdoors (such as *Lazare, veni foras* dormant-expert reprogramming in MoE models) consist purely of floating-point weights and cannot be caught by static file signatures alone. Mitigate these by verifying cryptographic provenance first and running agentic tool-use models inside network-isolated containers with human-in-the-loop approval.
 
-`scan_llm.py` uses only the Python standard library. `verify_ollama_models.py` requires `requests`:
+---
+
+## Prerequisites
+
+* **Python 3.10+**
+* **`requests`** (required only by `verify_ollama_models.py`; `LLM-Security-Malware-Scanner.py` uses only the Python standard library):
+  ```bash
+  pip install requests
+  ```
+
+---
+
+## 1. `LLM-Security-Malware-Scanner.py`
+
+Performs static inspection across directories containing Hugging Face snapshots, standalone weights, or Ollama `blobs/` without executing code.
+
+### What It Checks
+* **Pickle & PyTorch Bytecode Disassembly (`.bin`, `.pt`, `.pth`, `.pkl`, `.ckpt`, `.npy`, `.npz`):** Uses Python's `pickletools` to safely disassemble opcode streams, flagging dangerous callables (`GLOBAL`, `STACK_GLOBAL`, `INST`, `REDUCE`) referencing modules such as `os`, `subprocess`, `_posixsubprocess`, `sys`, `socket`, `eval`, `exec`, `site`, `atexit`, `ctypes`, `runpy`, and `importlib`.
+* **Binary GGUF Header & Chat-Template Auditing (`.gguf` and extensionless Ollama `sha256-*` blobs):** Parses the GGUF binary key-value header (`metadata_kv_count`), skips `tokenizer.ggml.*` vocabulary arrays to prevent false positives on code tokens, and scans `tokenizer.chat_template` and string metadata for Jinja2 Server-Side Template Injection (SSTI) and agent-hijacking payloads.
+* **Safetensors Metadata Inspection (`.safetensors`):** Validates the 8-byte header length (flagging oversized header DoS attempts) and scans `__metadata__` for embedded SSTI or Hydra `_target_` RCE payloads.
+* **Keras Lambda Layer Detection (`.keras`, `.h5`):** Flags Keras models containing executable `Lambda` layers.
+* **Remote Code Execution Gatekeeping (`config.json`, `tokenizer_config.json`, `*.py`):** Alerts on `auto_map` entries, Hydra `_target_` callables, and bundled Python scripts that execute when loaded with `trust_remote_code=True`.
+
+### How to Run
+Pass the target directory containing your downloaded models or Ollama blobs:
 
 ```bash
-pip install requests
+# Scan a downloaded Hugging Face / GGUF model folder
+python LLM-Security-Malware-Scanner.py E:\models\Qwen2.5-32B
+
+# Scan local Ollama weight blobs directly
+python LLM-Security-Malware-Scanner.py Z:\.ollama\models\blobs
 ```
+
+### Output Format
+* Lists every scanned artifact with its detected format and file size (`[CLEAN]` in green vs. `[REQUIRES FURTHER ANALYSIS]` in **bold red**).
+* Prints a detailed red alert breakdown at the bottom for every flagged file.
 
 ---
 
-## Usage
+## 2. `verify_ollama_models.py`
 
-### Scanning a Downloaded Model Directory
-Point `scan_llm.py` at any local Hugging Face snapshot folder or directory containing `.gguf`, `.safetensors`, `.bin`, or `.pt` files:
+Audits a local Ollama model directory by checking every manifest against its on-disk blob and upstream registry checksum.
 
-```bash
-python scan_llm.py /path/to/downloaded/model_folder
-```
+### What It Checks
+1. **Local Disk Integrity:** Recomputes the SHA-256 hash of every primary weight blob (`application/vnd.ollama.image.model`) in `blobs/` and compares it against the digest declared in `manifests/`.
+2. **Hugging Face LFS Verification (`hf.co/...` & mapped repos):** Queries the Hugging Face Hub API and Git LFS `ETag` headers to verify that locally pulled GGUF blobs match Hugging Face's upstream SHA-256 checksums byte-for-byte.
+3. **Official Ollama Registry Verification (`registry.ollama.ai`):** Queries Ollama's OCI manifest API (`v2/<namespace>/<model>/manifests/<tag>`) to verify standard library models against Ollama's official layer digests.
 
-### Auditing Local Ollama Models
-Configure `OLLAMA_MODELS_DIR` at the top of `verify_ollama_models.py` (defaults to `Z:\.ollama\models`) and run:
+### Configuration & How to Run
+By default, `verify_ollama_models.py` points to `Z:\.ollama\models` (edit `OLLAMA_MODELS_DIR` at the top of the script if your Ollama store is located elsewhere, such as `~/.ollama/models` on Linux/macOS):
 
 ```bash
 python verify_ollama_models.py
 ```
 
-#### Interpreting Auditor Status Codes
-* **`[OK - HF]` / `[OK - OLLAMA]`**: On-disk blob SHA-256 matches the local manifest and the official upstream registry.
-* **`DISK_TAMPER_OR_CORRUPTION`**: The blob on disk does not match its manifest SHA-256 (file modified or corrupted). Remove with `ollama rm <model>` and re-pull.
-* **`HUGGINGFACE_HASH_MISMATCH`**: Local GGUF SHA-256 does not match any file in the target Hugging Face repository.
-* **`UNLISTED_OR_CUSTOM_MODEL`**: Expected for local custom `Modelfile` builds not hosted on `registry.ollama.ai`.
-* **`EMPTY_OR_NULL_LAYERS`**: Manifest has `null` layers, typically caused by an interrupted `ollama pull`.
+### Understanding Status Codes
+| Status | Meaning & Recommended Action |
+| :--- | :--- |
+| **`[OK - HF]` / `[OK - OLLAMA]`** | Local disk bytes match both the local manifest and the upstream cryptographic digest. |
+| **`DISK_TAMPER_OR_CORRUPTION`** | **Critical:** The file on disk does not match its own manifest SHA-256. Remove with `ollama rm <model>` and re-pull. |
+| **`HUGGINGFACE_HASH_MISMATCH`** | **Warning:** Local GGUF hash does not match any `.gguf` LFS object in the upstream Hugging Face repository. |
+| **`OLLAMA_REGISTRY_MISMATCH`** | Upstream Ollama pushed a newer revision/quantization to that tag since you pulled it. Run `ollama pull <model>` to sync. |
+| **`UNLISTED_OR_CUSTOM_MODEL`** | Expected for local custom `Modelfile` builds (`ollama create`) that do not exist on `registry.ollama.ai`. |
+| **`EMPTY_OR_NULL_LAYERS`** | Manifest has `null`/empty layers (typical of remote `:cloud` proxy tags or interrupted pulls). |
 
 ---
 
-## Defense-in-Depth Best Practices
+## Updating Your Git Repository
 
-Static scanners and hash verifiers protect against file-level malware and tampered downloads, but **cannot detect subtle weight-level neural backdoors** (such as reprogrammed dormant MoE experts). When running local LLMs with agentic tool access:
-
-1. **Prefer `.safetensors` and `.gguf`** over legacy `.bin` or `.pt` pickle checkpoints.
-2. **Avoid `trust_remote_code=True`** unless you have manually audited every `.py` file in the repository.
-3. **Sandbox Agent Execution:** Run local inference and tool-calling agents inside rootless containers (Docker/Podman) with `--network=none` and require human-in-the-loop approval before executing shell commands or file writes.
+```powershell
+cd E:\dev\llm
+git add README.md LLM-Security-Malware-Scanner.py verify_ollama_models.py
+git commit -m "Update README with current filenames and usage guide"
+git push
+```
